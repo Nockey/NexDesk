@@ -1,0 +1,15 @@
+# Python Virtual Environment
+venv/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Local database file
+# (Even though we're using MySQL, if you ever used a .db file, it would be ignored)
+*.db
+*.sqlite
+*.sqlite3
+
+# Local config (if we ever move secrets)
+.env
