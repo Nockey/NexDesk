@@ -1,57 +1,111 @@
-import { useState, useEffect } from 'react';
-// Note: We don't import 'style.css' here because main.jsx already does it.
+import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import { AuthProvider } from './lib/auth-context';
+import { ThemeProvider } from './lib/theme-context';
+import { ProtectedRoute } from './components/ProtectedRoute';
+import { AppLayout } from './components/layout/AppLayout';
+
+// Public pages
+import { LandingPage } from './pages/LandingPage';
+import { LoginPage } from './pages/LoginPage';
+import { RegisterPage } from './pages/RegisterPage';
+import { ForgotPasswordPage } from './pages/ForgotPasswordPage';
+
+// Protected pages
+import { DashboardPage } from './pages/DashboardPage';
+import { CreateTicketPage } from './pages/CreateTicketPage';
+import { MyTicketsPage } from './pages/MyTicketsPage';
+import { UnassignedTicketsPage } from './pages/UnassignedTicketsPage';
+import { MyAssignedTicketsPage } from './pages/MyAssignedTicketsPage';
+import { AnalyticsPage } from './pages/AnalyticsPage';
+import { UnauthorizedPage } from './pages/UnauthorizedPage';
+import { NotFoundPage } from './pages/NotFoundPage';
 
 function App() {
-  const [backendMessage, setBackendMessage] = useState('');
-  const [loading, setLoading] = useState(true);
-
-  // This hook runs once when the component loads
-  useEffect(() => {
-    // Fetch data from our FastAPI backend
-    fetch('http://127.0.0.1:8000/') // This is the backend server address
-      .then(response => {
-        if (!response.ok) {
-          throw new Error('Network response was not ok');
-        }
-        return response.json();
-      })
-      .then(data => {
-        setBackendMessage(data.message); // Set the message from the API
-        setLoading(false);
-      })
-      .catch(error => {
-        console.error('There was a problem with the fetch operation:', error);
-        setBackendMessage('Failed to connect to backend.');
-        setLoading(false);
-      });
-  }, []); // The empty array [] means this effect runs only once
-
   return (
-    <div className="flex items-center justify-center min-h-screen bg-gray-900 text-white">
-      <div className="text-center p-8 bg-gray-800 rounded-lg shadow-2xl max-w-md mx-auto">
-        
-        {/* Simple Logo/Icon */}
-        <svg className="w-16 h-16 mx-auto mb-4 text-blue-400" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
-          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z" />
-          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 11a3 3 0 11-6 0 3 3 0 016 0z" />
-        </svg>
-        
-        <h1 className="text-4xl font-bold text-blue-400 mb-4">NexDesk</h1>
-        
-        <p className="text-xl text-gray-300 mb-6">Frontend is running.</p>
-        
-        <div className="bg-gray-700 p-4 rounded-lg">
-          <p className="text-lg font-medium text-gray-200">Backend Status:</p>
-          {loading ? (
-            <p className="text-yellow-400 animate-pulse">Connecting...</p>
-          ) : (
-            <p className="text-green-400 font-bold">{backendMessage}</p>
-          )}
-        </div>
-      </div>
-    </div>
+    <BrowserRouter>
+      <ThemeProvider>
+        <AuthProvider>
+          <Routes>
+            {/* Public Routes */}
+            <Route path="/" element={<LandingPage />} />
+            <Route path="/login" element={<LoginPage />} />
+            <Route path="/register" element={<RegisterPage />} />
+            <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+            <Route path="/unauthorized" element={<UnauthorizedPage />} />
+
+            {/* Protected Routes */}
+            <Route
+              path="/dashboard"
+              element={
+                <ProtectedRoute>
+                  <AppLayout>
+                    <DashboardPage />
+                  </AppLayout>
+                </ProtectedRoute>
+              }
+            />
+
+            {/* Ticket Management */}
+            <Route
+              path="/tickets/create"
+              element={
+                <ProtectedRoute allowedRoles={['customer', 'agent']}>
+                  <AppLayout>
+                    <CreateTicketPage />
+                  </AppLayout>
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/tickets/my"
+              element={
+                <ProtectedRoute allowedRoles={['customer']}>
+                  <AppLayout>
+                    <MyTicketsPage />
+                  </AppLayout>
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/tickets/unassigned"
+              element={
+                <ProtectedRoute allowedRoles={['agent', 'manager']}>
+                  <AppLayout>
+                    <UnassignedTicketsPage />
+                  </AppLayout>
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/tickets/my-assigned"
+              element={
+                <ProtectedRoute allowedRoles={['engineer']}>
+                  <AppLayout>
+                    <MyAssignedTicketsPage />
+                  </AppLayout>
+                </ProtectedRoute>
+              }
+            />
+
+            {/* Analytics - Manager only */}
+            <Route
+              path="/analytics"
+              element={
+                <ProtectedRoute allowedRoles={['manager']}>
+                  <AppLayout>
+                    <AnalyticsPage />
+                  </AppLayout>
+                </ProtectedRoute>
+              }
+            />
+
+            {/* Catch-all */}
+            <Route path="*" element={<NotFoundPage />} />
+          </Routes>
+        </AuthProvider>
+      </ThemeProvider>
+    </BrowserRouter>
   );
 }
 
 export default App;
-

@@ -1,0 +1,1872 @@
+================================================================================
+FILE: /backend/app/database.py
+================================================================================
+
+from sqlmodel import create_engine, SQLModel, Session
+from app.core.config import settings
+
+# This import is crucial! It tells SQLModel about your tables
+# when create_db_and_tables() is called.
+import app.models.models  
+
+# Create the main engine
+# We set echo=True for debugging, it will print all SQL commands
+# We read the full URL directly from the settings object
+engine = create_engine(str(settings.MYSQL_DATABASE_URL), echo=True)
+
+
+def create_db_and_tables():
+    """
+    Creates all tables in the database based on the models.
+    This function is called by the seeder or the main app startup.
+    """
+    try:
+        print("Connecting to database and creating tables...")
+        # The 'import app.models.models' above ensures that SQLModel's
+        # metadata knows about all your table models before this line runs.
+        SQLModel.metadata.create_all(engine)
+        print("Tables created successfully (if they didn't exist).")
+    except Exception as e:
+        print(f"Error creating tables: {e}")
+        raise
+
+def get_session():
+    """
+    FastAPI Dependency to get a database session per request.
+    We will use this in Sprint 1.
+    """
+    with Session(engine) as session:
+        yield session
+
+
+
+================================================================================
+FILE: /backend/app/main.py
+================================================================================
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from contextlib import asynccontextmanager
+from app.core.config import settings
+from app.database import create_db_and_tables
+from app.api.api_router import api_router
+
+# Asynchronous Context Manager for application lifespan events
+# This is the modern way to handle startup and shutdown events in FastAPI
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # --- Code to run ON STARTUP ---
+    print("Application startup...")
+    print("Creating database tables (if they don't exist)...")
+    # We call our function from database.py
+    create_db_and_tables()
+    print("Database tables checked/created.")
+    
+    yield  # The application runs while the 'yield' is active
+    
+    # --- Code to run ON SHUTDOWN (if needed) ---
+    print("Application shutdown...")
+
+# Create the main FastAPI application instance
+app = FastAPI(
+    title="NexDesk API",
+    description="API for the NexDesk network ticketing system.",
+    version="1.0.0",
+    lifespan=lifespan  # Pass in our startup/shutdown logic
+)
+
+# --- CORS Middleware Setup ---
+# This allows our React frontend to communicate with the backend
+if settings.BACKEND_CORS_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[str(origin) for origin in settings.BACKEND_CORS_ORIGINS],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+# --- Include the Main API Router ---
+# This pulls in all our endpoints from /api/api_router.py
+# All routes will be prefixed with /api/v1
+app.include_router(api_router, prefix=settings.API_V1_STR)
+
+# --- Root Endpoint ---
+# A simple "hello world" for the root URL
+@app.get("/", tags=["Root"])
+def read_root():
+    """
+    A simple "hello world" endpoint to confirm the API is running.
+    """
+    return {"message": "Welcome to the NexDesk API!"}
+
+
+
+================================================================================
+FILE: /backend/app/api/api_router.py
+================================================================================
+
+from fastapi import APIRouter
+
+from app.api.endpoints import auth, tickets, feedback, dashboard # Added feedback, dashboard
+
+api_router = APIRouter()
+
+# Include authentication routes (login, register - though register might be admin-only later)
+api_router.include_router(auth.router, prefix="/auth", tags=["Auth"])
+
+# Include core ticket routes (create, assign, status, reopen, helpers)
+api_router.include_router(tickets.router, prefix="/tickets", tags=["Tickets"])
+
+# Include feedback routes (submit feedback) - Prefix added here
+api_router.include_router(feedback.router, prefix="/tickets", tags=["Feedback"]) # Prefix matches tickets/
+
+# Include dashboard routes (stats, sla, performance)
+api_router.include_router(dashboard.router, prefix="/dashboard", tags=["Dashboard"])
+
+
+
+================================================================================
+FILE: /backend/app/api/dependencies.py
+================================================================================
+
+from fastapi import Depends, HTTPException, status
+from fastapi.security import OAuth2PasswordBearer
+from jose import JWTError, jwt
+from pydantic import ValidationError
+from sqlmodel import Session, select # Make sure select is imported
+
+from app.core.config import settings
+from app.core import security # Needed to verify token
+from app.models.models import User
+from app.models.schemas import TokenData # Import TokenData
+from app.database import get_session # Import the session getter
+
+# This tells FastAPI where to look for the token (in the Authorization header)
+# It expects a header like: "Authorization: Bearer <your_token>"
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
+
+async def get_current_user(
+    session: Session = Depends(get_session), token: str = Depends(oauth2_scheme)
+) -> User:
+    """
+    Dependency function to get the current user from the token.
+    Decodes the JWT token, validates it, and fetches the user from the database.
+    Raises HTTPException if the token is invalid or the user doesn't exist.
+    """
+    credentials_exception = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Could not validate credentials",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    try:
+        payload = jwt.decode(
+            token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM]
+        )
+        # --- FIX: Use 'sub' field from JWT payload ---
+        email: str = payload.get("sub")
+        if email is None:
+            raise credentials_exception
+        token_data = TokenData(sub=email, name=payload.get("name"), role=payload.get("role"))
+
+    except (JWTError, ValidationError) as e:
+         print(f"Token validation error: {e}") # Debugging
+         raise credentials_exception
+
+    # Fetch the user from the database using the email (sub) from the token
+    # --- FIX: Query using the 'sub' field from token_data ---
+    statement = select(User).where(User.email == token_data.sub)
+    user = session.exec(statement).first()
+
+    if user is None:
+        raise credentials_exception
+    return user
+
+async def get_current_active_user(
+    current_user: User = Depends(get_current_user),
+) -> User:
+    """
+    Optional: Add logic here if you need to check if a user is 'active'.
+    For now, just returns the user from get_current_user.
+    """
+    # if not current_user.is_active:
+    #     raise HTTPException(status_code=400, detail="Inactive user")
+    return current_user
+
+
+
+================================================================================
+FILE: /backend/app/core/config.py
+================================================================================
+
+import os
+from typing import List
+
+class Settings:
+    """
+    Holds all application settings. Reads from environment variables
+    with default values for local development.
+    """
+
+    # --- Database Credentials ---
+    # Read from environment variables, with defaults for local dev
+    # [FIX] Use the new, dedicated user
+    DB_USER: str = os.getenv("DB_USER", "root")
+    DB_PASSWORD: str = os.getenv("DB_PASSWORD", "root")
+    DB_HOST: str = os.getenv("DB_HOST", "localhost")
+    DB_PORT: str = os.getenv("DB_PORT", "3306")
+    DB_NAME: str = os.getenv("DB_NAME", "nexdesk")
+
+    # This builds the full connection string
+    # We use 'mysql+mysqlconnector' as our driver
+    MYSQL_DATABASE_URL: str = (
+        f"mysql+mysqlconnector://{DB_USER}:{DB_PASSWORD}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
+    )
+
+    # --- Security & JWT Settings ---
+    # Secret key for signing JWTs (MUST be kept secret in production)
+    # You can generate a good one with: openssl rand -hex 32
+    SECRET_KEY: str = os.getenv("SECRET_KEY", "09d25e094faa6ca2556c818166b7a9563b93f7099f6f0f4caa6cf63b88e8d3e7")
+    ALGORITHM: str = "HS256"
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 30  # Access token will be valid for 30 minutes
+
+    # --- API Prefix ---
+    API_V1_STR: str = "/api/v1"
+
+    # --- CORS Settings ---
+    # A list of origins that are allowed to make requests to our API
+    BACKEND_CORS_ORIGINS: List[str] = [
+        "http://localhost:5173",  # Default Vite React port
+        "http://localhost:3000",  # Default Create React App port
+        "http://localhost",
+        "http://127.0.0.1",
+    ]
+
+     # --- NEW: Sprint 4 Settings ---
+    # Gemini API URL (Using v1beta as an example, adjust if needed)
+    # NOTE: In a real app, the API key would also be in config/env
+    GEMINI_API_URL: str = os.getenv(
+        "GEMINI_API_URL",
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent"
+        # Leave key empty for Canvas environment, it injects automatically.
+        # If running truly locally outside Canvas, you'd need "?key=YOUR_API_KEY"
+    )
+
+    # Notification Webhook URL (Use a service like Webhook.site for testing)
+    NOTIFICATION_WEBHOOK_URL: str = os.getenv("NOTIFICATION_WEBHOOK_URL", "YOUR_WEBHOOK_URL_HERE")
+    # Example: "https://webhook.site/your-unique-id"
+
+    # Define API Key here if running locally outside Canvas
+    GEMINI_API_KEY: str = "AIzaSyDnaDSpfhRUt9N04lzIJZh9TESSs4a7c5E"
+
+# Create a single instance of the Settings class that the rest of the app can import
+settings = Settings()
+
+
+
+================================================================================
+FILE: /backend/app/core/security.py
+================================================================================
+
+from datetime import datetime, timedelta, timezone
+from typing import Any, Union
+from jose import JWTError, jwt
+from passlib.context import CryptContext
+
+from app.core.config import settings
+
+# --- Password Hashing Setup ---
+# We are using bcrypt as our hashing algorithm
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+def get_password_hash(password: str) -> str:
+    """Hashes a plain-text password."""
+    return pwd_context.hash(password)
+
+def verify_password(plain_password: str, hashed_password: str) -> bool:
+    """Verifies a plain-text password against a stored hash."""
+    return pwd_context.verify(plain_password, hashed_password)
+
+# --- JWT Token Creation & Verification ---
+
+def create_access_token(
+    data: dict, expires_delta: Union[timedelta, None] = None
+) -> str:
+    """
+    Creates a new JWT access token.
+    'data' (dict): The data to encode in the token (e.g., {'sub': user.email}).
+    'expires_delta' (timedelta): How long the token should be valid for.
+    """
+    to_encode = data.copy()
+    if expires_delta:
+        expire = datetime.now(timezone.utc) + expires_delta
+    else:
+        # Default to 15 minutes if no expiration is provided
+        expire = datetime.now(timezone.utc) + timedelta(minutes=15)
+    
+    to_encode.update({"exp": expire})
+    
+    encoded_jwt = jwt.encode(
+        to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM
+    )
+    return encoded_jwt
+
+
+def verify_token(token: str, credentials_exception: Exception) -> str:
+    """
+    Verifies a JWT token.
+    Returns the 'subject' (e.g., user's email) if the token is valid.
+    Raises the provided 'credentials_exception' if the token is invalid.
+    """
+    try:
+        payload = jwt.decode(
+            token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM]
+        )
+        # 'sub' (subject) is the key we use to store the user's email
+        email: str | None = payload.get("sub")
+        if email is None:
+            raise credentials_exception
+        return email
+    except JWTError:
+        # If the token is expired or malformed, raise the exception
+        raise credentials_exception
+
+
+
+================================================================================
+FILE: /backend/app/models/models.py
+================================================================================
+
+from sqlmodel import Field, SQLModel, Relationship, Column, VARCHAR
+from typing import Optional
+from datetime import datetime
+import enum
+
+# --- Enums (as defined in your project docs) ---
+
+class UserRole(str, enum.Enum):
+    customer = "customer"
+    agent = "agent"
+    engineer = "engineer"
+    manager = "manager"
+
+class TicketStatus(str, enum.Enum):
+    new = "new"
+    assigned = "assigned"
+    in_progress = "in_progress"
+    on_hold = "on_hold"
+    resolved = "resolved"
+    closed = "closed"
+    reopened = "reopened"
+
+class Severity(str, enum.Enum):
+    low = "low"
+    medium = "medium"
+    high = "high"
+
+class Priority(str, enum.Enum):
+    low = "low"
+    medium = "medium"
+    high = "high"
+
+# --- Table Models ---
+
+# User Table
+# Stores customers, agents, engineers, and managers
+class User(SQLModel, table=True):
+    user_id: Optional[int] = Field(default=None, primary_key=True)
+    name: str = Field(index=True)
+    email: str = Field(unique=True, index=True)
+    role: UserRole
+    contact_number: Optional[str] = None
+    location: Optional[str] = None
+    # We store a hash, never the plain password
+    password_hash: str
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+    # --- Relationships ---
+    # One-to-Many: One User (customer) can create many Tickets
+    # [FIX] We must specify 'foreign_keys' to resolve ambiguity
+    created_tickets: list["Ticket"] = Relationship(
+        back_populates="creator",
+        sa_relationship_kwargs={"foreign_keys": "Ticket.created_by_id"}
+    )
+    
+    # One-to-Many: One User (engineer) can be assigned many Tickets
+    # [FIX] We must specify 'foreign_keys' to resolve ambiguity
+    assigned_tickets: list["Ticket"] = Relationship(
+        back_populates="assignee",
+        sa_relationship_kwargs={"foreign_keys": "Ticket.assigned_to_id"}
+    )
+
+    # One-to-Many: One User can create many Action Logs
+    action_logs: list["TicketActionLog"] = Relationship(back_populates="updated_by")
+
+
+# IssueCategory Table
+# Defines the types of issues (e.g., "Connectivity", "Slow Speed")
+class IssueCategory(SQLModel, table=True):
+    category_id: Optional[int] = Field(default=None, primary_key=True)
+    # [FIX] Parameters like 'unique' and 'index' go INSIDE the Column
+    # when 'sa_column' is used.
+    category_name: str = Field(
+        sa_column=Column(VARCHAR(100), unique=True, index=True)
+    )
+
+    # One-to-Many: One Category can have many AI Classifications
+    ai_classifications: list["AiClassification"] = Relationship(back_populates="suggested_category")
+
+# SlaRule Table
+# Defines the business rules for SLAs (e.g., High Priority -> 4 hours)
+class SlaRule(SQLModel, table=True):
+    rule_id: Optional[int] = Field(default=None, primary_key=True)
+    severity: Severity
+    priority: Priority
+    # Time limit in hours
+    time_limit_hr: int
+
+# Ticket Table
+# This is the central table for the entire application
+class Ticket(SQLModel, table=True):
+    ticket_id: Optional[int] = Field(default=None, primary_key=True)
+    # Using TEXT for long descriptions
+    issue_description: str = Field(sa_column=Column(VARCHAR(2000))) 
+    status: TicketStatus = Field(default=TicketStatus.new, index=True)
+    severity: Severity = Field(default=Severity.low, index=True)
+    priority: Priority = Field(default=Priority.low, index=True)
+    created_at: datetime = Field(default_factory=datetime.utcnow, index=True)
+    updated_at: datetime = Field(default_factory=datetime.utcnow)
+
+    # --- Foreign Keys ---
+    created_by_id: int = Field(foreign_key="user.user_id")
+    category_id: int = Field(foreign_key="issuecategory.category_id")
+    assigned_to_id: Optional[int] = Field(default=None, foreign_key="user.user_id", index=True)
+    
+    # --- Relationships ---
+    # Many-to-One: Many Tickets are created by one User
+    # [FIX] We must specify 'foreign_keys'
+    creator: User = Relationship(
+        back_populates="created_tickets",
+        sa_relationship_kwargs={"foreign_keys": "[Ticket.created_by_id]"}
+    )
+    
+    # Many-to-One: Many Tickets are assigned to one User (engineer)
+    # [FIX] We must specify 'foreign_keys'
+    assignee: Optional[User] = Relationship(
+        back_populates="assigned_tickets",
+        sa_relationship_kwargs={"foreign_keys": "[Ticket.assigned_to_id]"}
+    )
+
+    # One-to-Many: One Ticket can have many Action Logs
+    action_logs: list["TicketActionLog"] = Relationship(back_populates="ticket")
+    
+    # One-to-Many: One Ticket can have many AI Classifications
+    ai_classifications: list["AiClassification"] = Relationship(back_populates="ticket")
+    
+    # One-to-One: One Ticket can have one Feedback
+    # We use 'uselist=False' to define a one-to-one relationship
+    feedback: Optional["Feedback"] = Relationship(
+        back_populates="ticket",
+        sa_relationship_kwargs={"uselist": False}
+    )
+
+# TicketActionLog Table
+# An audit trail of every change made to a ticket
+class TicketActionLog(SQLModel, table=True):
+    action_id: Optional[int] = Field(default=None, primary_key=True)
+    action_note: str = Field(sa_column=Column(VARCHAR(1000)))
+    # What status was it changed to? (e.g., "resolved")
+    status_change: Optional[TicketStatus] = None 
+    action_time: datetime = Field(default_factory=datetime.utcnow)
+    
+    # --- Foreign Keys ---
+    ticket_id: int = Field(foreign_key="ticket.ticket_id")
+    updated_by_id: int = Field(foreign_key="user.user_id")
+
+    # --- Relationships ---
+    # Many-to-One: Many logs belong to one Ticket
+    ticket: Ticket = Relationship(back_populates="action_logs")
+    # Many-to-One: Many logs are created by one User
+    updated_by: User = Relationship(back_populates="action_logs")
+
+# Feedback Table
+# Stores customer feedback (ratings/comments) for a ticket
+class Feedback(SQLModel, table=True):
+    feedback_id: Optional[int] = Field(default=None, primary_key=True)
+    # Rating from 1 to 5
+    rating: int
+    comment: Optional[str] = Field(default=None, sa_column=Column(VARCHAR(1000)))
+    feedback_time: datetime = Field(default_factory=datetime.utcnow)
+
+    # --- Foreign Keys ---
+    # A ticket can only have one feedback, so this key must be unique
+    ticket_id: int = Field(foreign_key="ticket.ticket_id", unique=True)
+    
+    # --- Relationships ---
+    # One-to-One: This feedback belongs to one Ticket
+    ticket: Ticket = Relationship(back_populates="feedback")
+
+# AiClassification Table
+# Stores the (mock) suggestions from the Gen AI
+class AiClassification(SQLModel, table=True):
+    classification_id: Optional[int] = Field(default=None, primary_key=True)
+    suggested_severity: Optional[Severity] = None
+    suggestion_reason: str = Field(sa_column=Column(VARCHAR(1000)))
+    confidence_score: Optional[float] = None
+    # Store the prompt for debugging
+    prompt_used: str = Field(sa_column=Column(VARCHAR(2000))) 
+    
+    # --- Foreign Keys ---
+    ticket_id: int = Field(foreign_key="ticket.ticket_id")
+    suggested_category_id: Optional[int] = Field(default=None, foreign_key="issuecategory.category_id")
+
+    # --- Relationships ---
+    # Many-to-One: Many suggestions belong to one Ticket
+    ticket: Ticket = Relationship(back_populates="ai_classifications")
+    # Many-to-One: Many suggestions can point to one Category
+    suggested_category: Optional[IssueCategory] = Relationship(back_populates="ai_classifications")
+
+
+
+================================================================================
+FILE: /backend/app/models/schemas.py
+================================================================================
+
+from typing import Optional, List # Added List
+from sqlmodel import SQLModel, Field as SQLModelField
+from pydantic import BaseModel, EmailStr, Field as PydanticField, field_validator
+from datetime import datetime
+
+# Import Enums from models
+from .models import UserRole, TicketStatus, Severity, Priority
+
+# --- Base Schemas ---
+class IssueCategoryBase(SQLModel):
+    category_name: str = SQLModelField(index=True, unique=True, max_length=100)
+
+class IssueCategoryRead(IssueCategoryBase):
+    category_id: int
+    class Config: from_attributes = True
+
+# --- Feedback Schemas (Ensure FeedbackRead is defined *before* TicketRead) ---
+class FeedbackBase(SQLModel):
+    rating: int = SQLModelField(ge=1, le=5) # Rating between 1 and 5
+    comment: Optional[str] = None
+
+class FeedbackCreate(FeedbackBase):
+    # ticket_id will come from URL path
+    pass
+
+class FeedbackRead(FeedbackBase):
+    feedback_id: int
+    ticket_id: int
+    feedback_time: datetime
+    class Config: from_attributes = True
+
+# --- User Schemas ---
+class UserBase(SQLModel):
+    name: str
+    email: EmailStr = SQLModelField(unique=True, index=True)
+    role: UserRole
+    contact_number: Optional[str] = None
+    location: Optional[str] = None
+
+class UserCreate(UserBase):
+    password: str = PydanticField(min_length=8)
+
+class UserRead(BaseModel):
+    user_id: int
+    name: str
+    email: EmailStr
+    role: UserRole
+    contact_number: Optional[str] = None
+    location: Optional[str] = None
+    created_at: datetime
+    class Config: from_attributes = True
+
+# --- Ticket Schemas ---
+class TicketBase(SQLModel):
+    issue_description: str = SQLModelField(min_length=10)
+
+class TicketCreate(BaseModel):
+    issue_description: str = PydanticField(min_length=10)
+    category_name: str
+    severity: Optional[Severity] = Severity.low
+    priority: Optional[Priority] = Priority.low
+    customer_email: Optional[EmailStr] = None
+
+class TicketRead(BaseModel): # Use Pydantic BaseModel for flexibility
+    ticket_id: int
+    status: TicketStatus
+    severity: Severity
+    priority: Priority
+    created_at: datetime
+    updated_at: datetime
+    created_by_id: int
+    category_id: int
+    assigned_to_id: Optional[int] = None
+    issue_description: str # Include from base
+
+    # --- ADD THIS LINE ---
+    # Include feedback if it exists (SQLModel handles relationship loading)
+    feedback: Optional[FeedbackRead] = None
+    # --------------------
+
+    class Config: from_attributes = True
+
+class TicketAssignRequest(BaseModel):
+    engineer_id: int
+
+class TicketStatusUpdateRequest(BaseModel):
+    status: TicketStatus
+    note: str = PydanticField(min_length=5)
+
+class TicketReopenRequest(BaseModel):
+    note: str = PydanticField(min_length=5)
+
+# --- Token Schemas ---
+class Token(BaseModel):
+    access_token: str
+    token_type: str
+
+class TokenData(BaseModel):
+    sub: Optional[str] = None
+    name: Optional[str] = None
+    role: Optional[UserRole] = None
+
+# --- Dashboard Schemas ---
+class DashboardStats(BaseModel):
+    total_tickets: int
+    new_tickets: int
+    reopened_tickets: int
+    assigned_tickets: int
+    in_progress_tickets: int
+    on_hold_tickets: int
+    resolved_tickets: int
+    closed_tickets: int
+
+class SlaTicketInfo(TicketRead): # Inherits TicketRead, will now also get feedback
+    sla_breached: bool
+
+class TeamPerformanceEntry(BaseModel):
+    engineer_id: int
+    engineer_name: str
+    resolved_count: int
+    avg_resolution_time_hrs: Optional[float] = None
+
+
+
+================================================================================
+FILE: /backend/app/services/ai_service.py
+================================================================================
+
+import logging
+import httpx
+import json
+from sqlmodel import Session, select
+from tenacity import retry, stop_after_attempt, wait_exponential, RetryError
+
+from app.models.models import Ticket, IssueCategory, Severity
+from app.core.config import settings # Import settings
+
+logger = logging.getLogger(__name__)
+
+# Define the expected JSON schema for Gemini's response
+GEMINI_JSON_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "suggested_severity": {
+            "type": "STRING",
+            "description": "Suggested severity: low, medium, or high.",
+            "enum": [Severity.low.value, Severity.medium.value, Severity.high.value] # Use enum values
+        },
+        "suggested_category_name": {
+            "type": "STRING",
+            "description": "Suggested category name from the provided list.",
+            # Enum will be added dynamically based on DB categories
+        },
+         "confidence_score": {
+             "type": "NUMBER",
+             "description": "Confidence score between 0.0 and 1.0 for the overall classification."
+         },
+         "suggestion_reason": {
+              "type": "STRING",
+              "description": "Brief (1 sentence) reason for the classification based on the description."
+         }
+    },
+    "required": ["suggested_severity", "suggested_category_name", "suggestion_reason", "confidence_score"]
+}
+
+# Retry decorator: waits exponentially, stops after 3 attempts on specific exceptions
+@retry(
+    wait=wait_exponential(multiplier=1, min=1, max=5),
+    stop=stop_after_attempt(3),
+    retry_error_callback=lambda retry_state: None # Return None if all retries fail
+)
+async def _call_gemini_api_with_retry(payload: dict) -> dict | None:
+    """Helper function to make the async API call with retry logic."""
+    # If running locally OUTSIDE Canvas and need API key:
+    api_key = settings.GEMINI_API_KEY
+    api_url = f"{settings.GEMINI_API_URL}?key={api_key}" if api_key else settings.GEMINI_API_URL
+    #api_url = settings.GEMINI_API_URL # Assumes key is in URL or handled by Canvas
+
+    async with httpx.AsyncClient() as client:
+        try:
+            logger.info(f"Calling Gemini API at {api_url}")
+            # logger.debug(f"Gemini Payload: {json.dumps(payload, indent=2)}") # Debugging payload
+            response = await client.post(
+                api_url,
+                headers={'Content-Type': 'application/json'},
+                json=payload,
+                timeout=30.0 # Increased timeout for generative models
+            )
+            response.raise_for_status() # Raise exception for 4xx/5xx errors
+
+            result = response.json()
+            # logger.debug(f"Gemini Raw Response: {json.dumps(result, indent=2)}") # Debugging response
+
+            # Safely extract text containing the JSON response from candidates
+            candidate = result.get("candidates", [{}])[0] if result.get("candidates") else {}
+            content_part = candidate.get("content", {}).get("parts", [{}])[0] if candidate.get("content") else {}
+            json_text = content_part.get("text")
+
+            if json_text:
+                logger.info("Successfully received JSON text from Gemini.")
+                # logger.debug(f"Gemini JSON Text: {json_text}")
+                # Attempt to parse the JSON string
+                try:
+                    parsed_json = json.loads(json_text)
+                    logger.info("Successfully parsed JSON response from Gemini.")
+                    return parsed_json
+                except json.JSONDecodeError as json_exc:
+                    logger.error(f"Error decoding JSON response from Gemini: {json_exc}. Response text: {json_text}")
+                    return None # Failed to parse valid JSON
+            else:
+                logger.warning("Gemini response did not contain expected text part.")
+                # Log the full response if text is missing for debugging
+                logger.debug(f"Gemini response missing text: {json.dumps(result, indent=2)}")
+                return None
+
+        except httpx.TimeoutException:
+            logger.warning("Gemini API call timed out. Retrying...")
+            raise # Reraise to trigger tenacity retry
+        except httpx.RequestError as exc:
+            # Errors related to connection, DNS, etc. Often worth retrying.
+            logger.error(f"HTTP Request error calling Gemini API: {exc}. Retrying...")
+            raise # Reraise to trigger tenacity retry
+        except httpx.HTTPStatusError as exc:
+            logger.error(f"HTTP Status error calling Gemini API: {exc.response.status_code} - {exc.response.text}")
+            # Only retry server errors (5xx)
+            if 500 <= exc.response.status_code < 600:
+                logger.warning("Gemini returned server error. Retrying...")
+                raise # Reraise server errors to trigger retry
+            else:
+                 # Client errors (4xx) usually mean bad request, don't retry
+                 logger.error(f"Gemini returned client error {exc.response.status_code}. Not retrying.")
+                 return None
+        except Exception as exc:
+             # Catch unexpected errors during the API call process
+             logger.error(f"An unexpected error occurred calling Gemini: {exc}", exc_info=True)
+             # Do not retry unexpected errors by default
+             return None
+
+async def get_ai_classification(session: Session, ticket: Ticket) -> dict:
+    """
+    Calls the Gemini API asynchronously to classify a ticket based on its description.
+    Returns a dictionary with suggested severity, category_name, etc., or defaults.
+    """
+    logger.info(f"--- REAL AI SERVICE CALLED for Ticket ID: {ticket.ticket_id} ---")
+
+    # 1. Get available category names from DB for the prompt
+    try:
+        category_statement = select(IssueCategory.category_name)
+        results = session.exec(category_statement).all()
+        available_categories = results if results else ["General Issue", "Connectivity", "Slow Speed"] # Fallback categories
+        logger.info(f"Available categories for AI prompt: {available_categories}")
+    except Exception as db_exc:
+        logger.error(f"Failed to fetch categories from DB for AI prompt: {db_exc}", exc_info=True)
+        available_categories = ["General Issue", "Connectivity", "Slow Speed"] # Use fallback
+
+    # 2. Construct the prompt for Gemini
+    prompt = f"""
+    Analyze the following IT support ticket description and classify it.
+    Description: "{ticket.issue_description}"
+
+    Available Categories: {', '.join(available_categories)}
+    Available Severities: low, medium, high
+
+    Based *only* on the description and the available options, suggest the most appropriate severity and category.
+    Provide a confidence score (0.0 to 1.0) and a brief (1 sentence) reason for your classification.
+    Format your response STRICTLY as a JSON object matching the provided schema.
+    """
+
+    # 3. Prepare the payload for Gemini API with JSON schema enforcement
+    schema_with_dynamic_enum = GEMINI_JSON_SCHEMA.copy()
+    schema_with_dynamic_enum["properties"]["suggested_category_name"]["enum"] = available_categories
+
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "responseSchema": schema_with_dynamic_enum,
+        },
+        # Optional: Add safety settings if needed
+        # "safetySettings": [ ... ]
+    }
+
+    # 4. Call the API (async with retry)
+    ai_result_json: dict | None = None
+    try:
+        ai_result_json = await _call_gemini_api_with_retry(payload)
+    except RetryError:
+         logger.error("Gemini API call failed after multiple retries.")
+         ai_result_json = None # Ensure it's None if all retries failed
+
+    # 5. Process the result or return defaults
+    if ai_result_json and isinstance(ai_result_json, dict):
+        logger.info(f"AI classification successful for ticket {ticket.ticket_id}")
+        # Validate required fields are present, though schema should enforce this
+        processed_result = {
+            "suggested_severity": ai_result_json.get("suggested_severity"),
+            # Find the category ID matching the returned name
+            "suggested_category_id": None, # Default to None
+            "suggestion_reason": ai_result_json.get("suggestion_reason", "AI suggestion."),
+            "confidence_score": ai_result_json.get("confidence_score"),
+            "prompt_used": prompt, # Log the prompt for debugging
+        }
+        # Attempt to map suggested category name back to ID
+        suggested_name = ai_result_json.get("suggested_category_name")
+        if suggested_name:
+             cat_id_statement = select(IssueCategory.category_id).where(IssueCategory.category_name == suggested_name)
+             cat_id_result = session.exec(cat_id_statement).first()
+             if cat_id_result:
+                 processed_result["suggested_category_id"] = cat_id_result
+                 logger.info(f"Mapped AI category '{suggested_name}' to ID: {cat_id_result}")
+             else:
+                 logger.warning(f"AI suggested category '{suggested_name}' not found in database.")
+
+        logger.info(f"--- REAL AI SERVICE ENDED --- Returning: {processed_result}")
+        return processed_result
+    else:
+        logger.warning(f"AI classification failed or returned invalid data for ticket {ticket.ticket_id}. Returning defaults.")
+        # Return default values if AI fails
+        default_result = {
+            "suggested_severity": None,
+            "suggested_category_id": None,
+            "suggestion_reason": "AI classification failed or unavailable.",
+            "confidence_score": 0.0,
+            "prompt_used": prompt,
+        }
+        logger.info(f"--- REAL AI SERVICE ENDED --- Returning defaults: {default_result}")
+        return default_result
+
+# Potential future AI function
+# async def get_ai_resolution_suggestion(session: Session, ticket: Ticket) -> str:
+#    logger.info(f"--- REAL AI RESOLUTION SUGGESTION for Ticket ID: {ticket.ticket_id} ---")
+#    # 1. Fetch relevant history/similar tickets (RAG - advanced)
+#    # 2. Construct prompt
+#    # 3. Call Gemini API (text generation, not JSON schema)
+#    # 4. Return suggested step(s) as a string
+#    return "Mock suggestion: Check the customer's modem connection."
+
+
+
+================================================================================
+FILE: /backend/app/services/notification_service.py
+================================================================================
+
+import logging
+
+logger = logging.getLogger(__name__)
+
+# Mock function - Just logs the notification
+def send_notification(to: str, message: str):
+    """
+    (MOCK) Simulates sending a notification (e.g., email, SMS).
+    Currently just prints to the console/log.
+    """
+    logger.info(f"--- MOCK NOTIFICATION SERVICE CALLED ---")
+    logger.info(f"Recipient: {to}")
+    logger.info(f"Message: {message}")
+    logger.info(f"--- MOCK NOTIFICATION SERVICE ENDED ---")
+    # In a real service, this would involve API calls (e.g., to Twilio, SendGrid, or a webhook)
+    # We will implement the real version (e.g., webhook) in Sprint 4.
+
+    # No return value needed for the mock
+
+
+
+================================================================================
+FILE: /backend/app/services/ticket_service.py
+================================================================================
+
+# backend/app/services/ticket_service.py
+from datetime import datetime
+from sqlmodel import Session, select
+from fastapi import HTTPException, status
+
+from app.models.models import (
+    Ticket, User, TicketStatus, TicketActionLog, UserRole
+)
+# Import MOCK notification service
+from app.services import notification_service # This is the sync mock version
+import logging
+
+logger = logging.getLogger(__name__)
+
+# --- assign_ticket is SYNC ---
+def assign_ticket( # <--- Removed async
+    session: Session, ticket: Ticket, engineer: User, assigner: User
+) -> Ticket:
+    """Assigns a ticket to an engineer. SYNC."""
+    logger.info(f"Attempting to assign ticket {ticket.ticket_id} to {engineer.email} by {assigner.email}")
+    # --- Validation ---
+    if ticket.status not in [TicketStatus.new, TicketStatus.reopened]:
+        logger.warning(f"Assign failed: Ticket {ticket.ticket_id} has invalid status {ticket.status}")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Ticket #{ticket.ticket_id} cannot be assigned (status: {ticket.status}).",
+        )
+    if engineer.role != UserRole.engineer:
+         logger.warning(f"Assign failed: User {engineer.email} is not an engineer.")
+         raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"User {engineer.email} is not an engineer.",
+        )
+
+    # --- Update ticket fields (Sync) ---
+    ticket.assigned_to_id = engineer.user_id
+    ticket.status = TicketStatus.assigned
+    ticket.updated_at = datetime.utcnow()
+
+    # --- Create action log (Sync) ---
+    log_entry = TicketActionLog(
+        ticket_id=ticket.ticket_id,
+        updated_by_id=assigner.user_id, # Log the user performing the action
+        action_note=f"Assigned to engineer {engineer.name} ({engineer.email}) by {assigner.name}.",
+        status_change=TicketStatus.assigned,
+    )
+    session.add(log_entry)
+    session.add(ticket) # Add the updated ticket object to the session
+
+    # --- Commit changes (Sync) ---
+    try:
+        session.commit()
+        session.refresh(ticket) # Refresh to get DB-generated fields/confirm state
+        session.refresh(log_entry) # Refresh log entry too if needed later
+        logger.info(f"Ticket {ticket.ticket_id} assigned successfully to {engineer.email}")
+    except Exception as e:
+         logger.error(f"Error committing assignment for ticket {ticket.ticket_id}: {e}", exc_info=True)
+         session.rollback() # Rollback transaction on error
+         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Database error during assignment.")
+
+
+    # --- Call MOCK notification (Sync - NO await) ---
+    try:
+        notification_service.send_notification(
+            to=engineer.email,
+            message=f"New ticket #{ticket.ticket_id} has been assigned to you. Issue: '{ticket.issue_description[:50]}...'",
+        )
+    except Exception as notify_exc:
+         # Log notification errors but don't fail the whole operation
+         logger.error(f"Failed to send mock assignment notification for ticket {ticket.ticket_id}: {notify_exc}", exc_info=True)
+
+    return ticket
+
+# --- update_ticket_status is SYNC ---
+def update_ticket_status( # <--- Removed async
+    session: Session, ticket: Ticket, user: User, new_status: TicketStatus, note: str
+) -> Ticket:
+    """Updates the status of a ticket. SYNC."""
+    logger.info(f"Attempting status update for ticket {ticket.ticket_id} to {new_status} by {user.email}")
+
+    # --- Validation & State Transition Logic ---
+    valid_engineer_statuses = [TicketStatus.in_progress, TicketStatus.resolved, TicketStatus.on_hold]
+    current_status = ticket.status
+
+    if new_status == current_status:
+         logger.info(f"Status update skipped: Ticket {ticket.ticket_id} is already '{new_status}'.")
+         return ticket # No change needed
+
+    # Engineer-specific actions
+    if new_status in valid_engineer_statuses:
+        if ticket.assigned_to_id != user.user_id:
+            logger.warning(f"Status update failed: User {user.email} is not assigned engineer for ticket {ticket.ticket_id}")
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only the assigned engineer can update the status to In Progress, Resolved, or On Hold.",
+            )
+        # Add more granular rules if needed (e.g., must be 'in_progress' or 'assigned' before 'resolved')
+        if new_status == TicketStatus.resolved and current_status not in [TicketStatus.in_progress, TicketStatus.assigned, TicketStatus.on_hold, TicketStatus.reopened]: # Allow resolve from reopened too?
+             raise HTTPException(status_code=400, detail=f"Ticket cannot be resolved directly from status '{current_status}'.")
+        if new_status == TicketStatus.in_progress and current_status not in [TicketStatus.assigned, TicketStatus.on_hold, TicketStatus.reopened]: # Allow progress from reopened
+             raise HTTPException(status_code=400, detail=f"Ticket cannot be set to In Progress from status '{current_status}'.")
+
+    # Add rules for other roles/statuses if necessary (e.g., manager closing)
+    # elif new_status == TicketStatus.closed and user.role == UserRole.manager:
+    #     if current_status != TicketStatus.resolved:
+    #          raise HTTPException(status_code=400, detail="Only resolved tickets can be closed.")
+    #     pass # Allow manager to close resolved tickets
+
+    else:
+        # Block transitions not explicitly allowed by logic above
+        logger.warning(f"Status update failed: Invalid transition from {current_status} to {new_status} attempted by {user.email} (Role: {user.role}) for ticket {ticket.ticket_id}")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid status transition from '{current_status}' to '{new_status}' is not allowed for your role.",
+        )
+
+    if not note or len(note) < 5:
+         logger.warning(f"Status update failed for ticket {ticket.ticket_id}: Note missing or too short.")
+         raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="An action note (min 5 chars) is required to update the status.",
+         )
+
+
+    # --- Update Ticket (Sync) ---
+    ticket.status = new_status
+    ticket.updated_at = datetime.utcnow()
+
+    # --- Create Action Log (Sync) ---
+    log_entry = TicketActionLog(
+        ticket_id=ticket.ticket_id,
+        updated_by_id=user.user_id, # User performing action
+        action_note=note,
+        status_change=new_status, # Log the new status
+    )
+    session.add(log_entry)
+    session.add(ticket) # Add updated ticket
+
+    # --- Commit changes (Sync) ---
+    try:
+        session.commit()
+        session.refresh(ticket)
+        session.refresh(log_entry)
+        logger.info(f"Ticket {ticket.ticket_id} status updated successfully to {new_status}")
+    except Exception as e:
+         logger.error(f"Error committing status update for ticket {ticket.ticket_id}: {e}", exc_info=True)
+         session.rollback()
+         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Database error during status update.")
+
+
+    # --- Call MOCK Notifications on Resolution (Sync - NO await) ---
+    if new_status == TicketStatus.resolved:
+        # Need creator object for email
+        creator = session.get(User, ticket.created_by_id)
+        if creator:
+            try:
+                 notification_service.send_notification(
+                    to=creator.email,
+                    message=f"Your ticket #{ticket.ticket_id} ('{ticket.issue_description[:30]}...') has been resolved. You can provide feedback or reopen if needed.",
+                )
+            except Exception as notify_exc:
+                 logger.error(f"Failed to send mock resolution notification for ticket {ticket.ticket_id}: {notify_exc}", exc_info=True)
+        else:
+             logger.warning(f"Could not find creator (ID: {ticket.created_by_id}) to notify for resolved ticket {ticket.ticket_id}")
+
+
+    return ticket
+
+
+# --- reopen_ticket is SYNC ---
+def reopen_ticket(session: Session, ticket: Ticket, user: User, note: str) -> Ticket: # <--- Removed async
+    """Allows customer to reopen ticket. SYNC."""
+    logger.info(f"Attempting to reopen ticket {ticket.ticket_id} by user {user.email}")
+    # --- Validation ---
+    if ticket.status not in [TicketStatus.resolved, TicketStatus.closed]:
+        logger.warning(f"Reopen failed: Ticket {ticket.ticket_id} has invalid status {ticket.status}")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Ticket #{ticket.ticket_id} cannot be reopened (status: {ticket.status}).",
+        )
+    if ticket.created_by_id != user.user_id:
+        logger.warning(f"Reopen failed: User {user.email} is not the creator of ticket {ticket.ticket_id}")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the ticket creator can reopen the ticket.",
+        )
+    if not note or len(note) < 5:
+         logger.warning(f"Reopen failed for ticket {ticket.ticket_id}: Note is missing or too short.")
+         raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="A note (min 5 chars) explaining the reason is required to reopen the ticket.",
+         )
+
+    # --- Update Ticket (Sync) ---
+    ticket.status = TicketStatus.reopened
+    ticket.assigned_to_id = None # Clear assignee, goes back to unassigned queue
+    ticket.updated_at = datetime.utcnow()
+
+    # --- Create Action Log (Sync) ---
+    log_entry = TicketActionLog(
+        ticket_id=ticket.ticket_id,
+        updated_by_id=user.user_id, # Customer performed the action
+        action_note=f"Ticket reopened by customer. Reason: {note}",
+        status_change=TicketStatus.reopened,
+    )
+    session.add(log_entry)
+    session.add(ticket) # Add updated ticket
+
+    # --- Commit changes (Sync) ---
+    try:
+        session.commit()
+        session.refresh(ticket)
+        session.refresh(log_entry)
+        logger.info(f"Ticket {ticket.ticket_id} reopened successfully by {user.email}")
+    except Exception as e:
+        logger.error(f"Error committing reopen for ticket {ticket.ticket_id}: {e}", exc_info=True)
+        session.rollback()
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Database error during reopen.")
+
+    # --- Call MOCK Notification to Agents/Managers (Sync - NO await) ---
+    try:
+        notification_service.send_notification(
+            to="agent_manager_group@nexdesk.com", # Placeholder group
+            message=f"Ticket #{ticket.ticket_id} has been reopened by customer {user.name} ({user.email}). Reason: {note}",
+        )
+    except Exception as notify_exc:
+         logger.error(f"Failed to send mock reopen notification for ticket {ticket.ticket_id}: {notify_exc}", exc_info=True)
+
+    return ticket
+
+
+
+================================================================================
+FILE: /backend/app/api/endpoints/auth.py
+================================================================================
+
+import re
+from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.security import OAuth2PasswordRequestForm
+from sqlmodel import Session, select
+from typing import Any
+
+from app.models.models import User, UserRole
+from app.models.schemas import UserCreate, UserRead, Token
+from app.api.dependencies import get_session
+from app.core import security
+
+router = APIRouter()
+
+
+@router.post("/register", response_model=UserRead)
+def register_new_user(
+    *, session: Session = Depends(get_session), user_in: UserCreate
+) -> User:
+    """
+    Create a new user.
+    - Validates email and password.
+    - Hashes the password.
+    - Saves to the database.
+    """
+    # Check if user with this email already exists
+    statement = select(User).where(User.email == user_in.email)
+    existing_user = session.exec(statement).first()
+    if existing_user:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="A user with this email already exists.",
+        )
+
+    # Validate password
+    password = user_in.password
+    if len(password) < 8:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Password must be at least 8 characters long.",
+        )
+    if not re.search(r"[A-Z]", password):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Password must contain at least one uppercase letter.",
+        )
+    if not re.search(r"[0-9]", password):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Password must contain at least one number.",
+        )
+    if not re.search(r"[!@#$%^&*(),.?:{}|<>_]", password):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Password must contain at least one special character.",
+        )
+
+    # Hash the password
+    hashed_password = security.get_password_hash(user_in.password)
+
+    # Create user object
+    # We use .from_orm() to create the User model from the UserCreate schema
+    user = User.from_orm(user_in, update={"password_hash": hashed_password})
+
+    # Add to session, commit, and refresh
+    session.add(user)
+    try:
+        session.commit()
+        session.refresh(user)
+    except Exception as e:
+        session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"An error occurred while creating the user: {e}",
+        )
+
+    return user
+
+
+@router.post("/login", response_model=Token)
+def login_for_access_token(
+    *,
+    session: Session = Depends(get_session),
+    form_data: OAuth2PasswordRequestForm = Depends(),
+) -> Token:
+    """
+    Standard OAuth2 password flow.
+    - Takes username (email) and password from form data.
+    - Verifies the user and password.
+    - Returns a JWT access token.
+    """
+    try:
+        # 1. Find the user by email (form_data.username is the email)
+        statement = select(User).where(User.email == form_data.username)
+        user = session.exec(statement).first()
+
+        # 2. Check if user exists and password is correct
+        if not user or not security.verify_password(form_data.password, user.password_hash):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Incorrect email or password",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        # 3. Create the access token
+        access_token_expires = security.timedelta(
+            minutes=security.settings.ACCESS_TOKEN_EXPIRE_MINUTES,
+        )
+        
+        # --- THIS IS THE FIX ---
+        # We now add the user's role and name to the token
+        # so the frontend can use them.
+        token_data = {
+            "sub": user.email, 
+            "name": user.name,
+            "role": user.role.value  # user.role is an Enum, .value gives the string
+        }
+        # ------------------------
+
+        access_token = security.create_access_token(data=token_data, expires_delta=access_token_expires)
+
+        return Token(access_token=access_token, token_type="bearer")
+
+    except HTTPException:
+        raise  # Re-raise validation errors
+    except Exception as e:
+        # Catch any other unexpected errors
+        print(f"Login error: {e}") # Log the full error
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="An unexpected error occurred during login.",
+        )
+
+
+
+================================================================================
+FILE: /backend/app/api/endpoints/dashboard.py
+================================================================================
+
+# backend/app/api/endpoints/dashboard.py
+import logging
+from typing import List
+from datetime import datetime, timedelta
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlmodel import Session, select, func
+
+from app.api.dependencies import get_session, get_current_user
+from app.models.models import User, Ticket, TicketStatus, UserRole, SlaRule
+from app.models.schemas import DashboardStats, SlaTicketInfo, TeamPerformanceEntry
+
+router = APIRouter()
+logger = logging.getLogger(__name__)
+
+@router.get("/stats", response_model=DashboardStats)
+def get_dashboard_stats(
+    *,
+    session: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user) # Manager access check
+):
+    """
+    Get basic ticket count statistics for the manager dashboard.
+    Protected: Accessible by managers.
+    """
+    if current_user.role != UserRole.manager:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized")
+    logger.info(f"Manager {current_user.email} requesting dashboard stats.")
+
+    # Efficiently count tickets by status using SQLModel/SQLAlchemy grouping
+    try:
+        counts = session.exec(
+            select(Ticket.status, func.count(Ticket.ticket_id))
+            .group_by(Ticket.status)
+        ).all()
+
+        # Convert list of tuples [(status, count), ...] into a dictionary
+        status_counts = {status: count for status, count in counts}
+
+        stats = DashboardStats(
+            total_tickets=sum(status_counts.values()),
+            new_tickets=status_counts.get(TicketStatus.new, 0),
+            reopened_tickets=status_counts.get(TicketStatus.reopened, 0),
+            assigned_tickets=status_counts.get(TicketStatus.assigned, 0),
+            in_progress_tickets=status_counts.get(TicketStatus.in_progress, 0),
+            on_hold_tickets=status_counts.get(TicketStatus.on_hold, 0),
+            resolved_tickets=status_counts.get(TicketStatus.resolved, 0),
+            closed_tickets=status_counts.get(TicketStatus.closed, 0),
+        )
+        logger.info(f"Dashboard stats calculated: {stats.model_dump()}") # Use model_dump() for Pydantic V2
+        return stats
+    except Exception as e:
+        logger.error(f"Error calculating dashboard stats: {e}", exc_info=True)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Could not calculate statistics.")
+
+
+@router.get("/sla-report", response_model=List[SlaTicketInfo])
+def get_sla_report(
+    *,
+    session: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user) # Manager access check
+):
+    """
+    Get a list of open tickets with SLA breach status (calculated on the fly).
+    Protected: Accessible by managers.
+    """
+    if current_user.role != UserRole.manager:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized")
+    logger.info(f"Manager {current_user.email} requesting SLA report.")
+
+    try:
+        # 1. Fetch all SLA rules into a dictionary for quick lookup
+        sla_rules_query = select(SlaRule)
+        sla_rules_list = session.exec(sla_rules_query).all()
+        sla_lookup = {(rule.severity, rule.priority): rule.time_limit_hr for rule in sla_rules_list}
+        if not sla_lookup:
+            logger.warning("No SLA rules found in the database. SLA report may be inaccurate.")
+
+        # 2. Fetch open tickets
+        open_statuses = [
+            TicketStatus.new, TicketStatus.reopened, TicketStatus.assigned,
+            TicketStatus.in_progress, TicketStatus.on_hold
+        ]
+        open_tickets_statement = select(Ticket).where(Ticket.status.in_(open_statuses)).order_by(Ticket.created_at)
+        open_tickets = session.exec(open_tickets_statement).all()
+        logger.info(f"Found {len(open_tickets)} open tickets for SLA report.")
+
+        # 3. Process tickets and calculate breach status
+        now = datetime.utcnow()
+        sla_report: List[SlaTicketInfo] = []
+
+        for ticket in open_tickets:
+            sla_hours = sla_lookup.get((ticket.severity, ticket.priority))
+            is_breached = False
+            if sla_hours is not None and ticket.created_at is not None:
+                try:
+                     ticket_created_at = ticket.created_at.replace(tzinfo=None) if ticket.created_at.tzinfo else ticket.created_at
+                     deadline = ticket_created_at + timedelta(hours=sla_hours)
+                     if now > deadline:
+                         is_breached = True
+                except TypeError as te:
+                     logger.error(f"Error calculating deadline for ticket {ticket.ticket_id}: {te}. Check created_at type.", exc_info=True)
+                     is_breached = False
+            elif sla_hours is None:
+                 logger.debug(f"No matching SLA rule found for ticket {ticket.ticket_id} (Severity: {ticket.severity}, Priority: {ticket.priority})")
+            elif ticket.created_at is None:
+                logger.warning(f"Ticket {ticket.ticket_id} has null created_at, cannot calculate SLA breach.")
+
+            # --- CORRECT Pydantic V2 Method using Dictionary ---
+            try:
+                # 1. Create a dictionary from the ticket model instance
+                #    Iterate through fields defined in SlaTicketInfo to get data from the ticket ORM object
+                ticket_data = {}
+                for field_name in SlaTicketInfo.model_fields:
+                    if field_name != 'sla_breached' and hasattr(ticket, field_name):
+                         # Copy attribute from ORM object if it exists and is needed by the schema
+                         ticket_data[field_name] = getattr(ticket, field_name)
+                    # Handle nested models like 'feedback' if needed - SQLModel might load them automatically
+                    elif field_name == 'feedback' and hasattr(ticket, 'feedback') and ticket.feedback:
+                         # Assuming FeedbackRead schema exists and matches
+                         # ticket_data['feedback'] = FeedbackRead.model_validate(ticket.feedback) # Validate nested if necessary
+                         ticket_data['feedback'] = ticket.feedback # Rely on Pydantic's recursive validation
+
+                # 2. Add the calculated field to the dictionary
+                ticket_data['sla_breached'] = is_breached
+
+                # 3. Validate the complete dictionary
+                ticket_info = SlaTicketInfo.model_validate(ticket_data)
+                sla_report.append(ticket_info)
+            # ----------------------------------------------------
+            except Exception as model_exc:
+                 logger.error(f"Error validating SlaTicketInfo for ticket {ticket.ticket_id} with data: {ticket_data if 'ticket_data' in locals() else 'N/A'}: {model_exc}", exc_info=True)
+
+
+        logger.info(f"SLA report generated with {len(sla_report)} entries.")
+        return sla_report
+
+    except Exception as e:
+        logger.error(f"Error generating SLA report: {e}", exc_info=True)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Could not generate SLA report.")
+
+
+@router.get("/team-performance", response_model=List[TeamPerformanceEntry])
+def get_team_performance(
+    *,
+    session: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user) # Manager access check
+):
+    """
+    Get basic team performance stats (resolved count per engineer).
+    Protected: Accessible by managers.
+    """
+    if current_user.role != UserRole.manager:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized")
+    logger.info(f"Manager {current_user.email} requesting team performance report.")
+
+    try:
+        # Query to count resolved tickets grouped by the assigned engineer
+        performance_query = (
+            select(
+                User.user_id,
+                User.name,
+                func.count(Ticket.ticket_id).label("resolved_count")
+            )
+            .join(Ticket, User.user_id == Ticket.assigned_to_id, isouter=False)
+            .where(User.role == UserRole.engineer)
+            .where(Ticket.status.in_([TicketStatus.resolved, TicketStatus.closed]))
+            .group_by(User.user_id, User.name)
+            .order_by(func.count(Ticket.ticket_id).desc())
+        )
+
+        results = session.exec(performance_query).all()
+        logger.info(f"Found {len(results)} engineers with resolved tickets.")
+
+        performance_list = [
+            TeamPerformanceEntry(
+                engineer_id=eng_id,
+                engineer_name=name,
+                resolved_count=count
+            ) for eng_id, name, count in results
+        ]
+
+        logger.info(f"Team performance report generated with {len(performance_list)} entries.")
+        return performance_list
+    except Exception as e:
+        logger.error(f"Error generating team performance report: {e}", exc_info=True)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Could not generate team performance report.")
+
+
+
+================================================================================
+FILE: /backend/app/api/endpoints/feedback.py
+================================================================================
+
+# backend/app/api/endpoints/feedback.py
+import logging
+from typing import List # Although we only have one endpoint for now
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlmodel import Session, select
+
+from app.api.dependencies import get_session, get_current_user
+from app.models.models import User, Ticket, Feedback, TicketStatus
+from app.models.schemas import FeedbackCreate, FeedbackRead
+
+router = APIRouter()
+logger = logging.getLogger(__name__)
+
+@router.post("/{ticket_id}/feedback", response_model=FeedbackRead, status_code=status.HTTP_201_CREATED)
+def submit_feedback(
+    *,
+    session: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user), # The customer giving feedback
+    ticket_id: int,
+    feedback_in: FeedbackCreate
+):
+    """
+    Allows the customer who created a ticket to submit feedback (rating/comment).
+    Protected: Requires logged-in user.
+    Validation:
+        - Checks if the ticket exists.
+        - Checks if the current user is the ticket creator.
+        - Checks if the ticket status is 'resolved' or 'closed'.
+        - Checks if feedback already exists for this ticket.
+    """
+    logger.info(f"Attempting to submit feedback for ticket {ticket_id} by user {current_user.email}")
+
+    # 1. Get the ticket
+    ticket = session.get(Ticket, ticket_id)
+    if not ticket:
+        logger.warning(f"Feedback submission failed: Ticket {ticket_id} not found.")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found")
+
+    # 2. Validate ownership
+    if ticket.created_by_id != current_user.user_id:
+        logger.warning(f"Feedback submission failed: User {current_user.email} not creator of ticket {ticket_id}.")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only submit feedback for your own tickets.",
+        )
+
+    # 3. Validate ticket status (Allow feedback only after resolution)
+    if ticket.status not in [TicketStatus.resolved, TicketStatus.closed]:
+        logger.warning(f"Feedback submission failed: Ticket {ticket_id} status is {ticket.status}.")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Feedback can only be submitted for resolved or closed tickets (current status: {ticket.status}).",
+        )
+
+    # 4. Check if feedback already exists
+    existing_feedback_statement = select(Feedback).where(Feedback.ticket_id == ticket_id)
+    existing_feedback = session.exec(existing_feedback_statement).first()
+    if existing_feedback:
+        logger.warning(f"Feedback submission failed: Feedback already exists for ticket {ticket_id}.")
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, # 409 Conflict
+            detail="Feedback has already been submitted for this ticket.",
+        )
+
+    # 5. Create Feedback object
+    feedback = Feedback(
+        ticket_id=ticket_id,
+        rating=feedback_in.rating,
+        comment=feedback_in.comment
+        # feedback_time is handled by default_factory in the model
+    )
+
+    # 6. Add, Commit, Refresh
+    try:
+        session.add(feedback)
+        session.commit()
+        session.refresh(feedback)
+        logger.info(f"Feedback submitted successfully for ticket {ticket_id} by {current_user.email}")
+    except Exception as e:
+        logger.error(f"Error committing feedback for ticket {ticket_id}: {e}", exc_info=True)
+        session.rollback()
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Database error submitting feedback.")
+
+    return feedback
+
+
+================================================================================
+FILE: /backend/app/api/endpoints/tickets.py
+================================================================================
+
+# backend/app/api/endpoints/tickets.py
+import logging
+from typing import List
+from datetime import datetime
+import asyncio # Keep asyncio for gather in create_ticket (if AI call remains async)
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlmodel import Session, select, SQLModel
+
+from app.api.dependencies import get_session, get_current_user
+from app.models.models import (
+    User, Ticket, TicketStatus, IssueCategory, Severity, Priority,
+    TicketActionLog, AiClassification, UserRole
+)
+from app.models.schemas import (
+    TicketCreate, TicketRead, TicketAssignRequest, TicketStatusUpdateRequest,
+    UserRead, IssueCategoryRead, TicketReopenRequest
+)
+# Import services (ai_service is async, notification and ticket services are now sync)
+from app.services import ai_service, notification_service, ticket_service
+
+router = APIRouter()
+logger = logging.getLogger(__name__)
+
+# --- create_ticket remains ASYNC (because ai_service is async) ---
+@router.post("/", response_model=TicketRead)
+async def create_ticket(
+    *,
+    session: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+    ticket_in: TicketCreate,
+) -> Ticket:
+    """
+    Create a new ticket. Calls AI to set initial severity/priority.
+    """
+    logger.info(f"Attempting to create ticket for user: {current_user.email}")
+
+    # 1. Validate Category (Sync)
+    category_statement = select(IssueCategory).where(IssueCategory.category_name == ticket_in.category_name)
+    category = session.exec(category_statement).first()
+    if not category:
+        logger.warning(f"Category '{ticket_in.category_name}' not found.")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Category '{ticket_in.category_name}' not found.")
+    logger.info(f"Category found: {category.category_name} (ID: {category.category_id})")
+
+    # 2. Determine Creator (Sync)
+    creator_id = current_user.user_id
+    creator_user = current_user
+    if current_user.role == UserRole.agent and ticket_in.customer_email:
+        # ... (find customer logic remains same) ...
+        customer_statement = select(User).where(User.email == ticket_in.customer_email).where(User.role == UserRole.customer)
+        customer = session.exec(customer_statement).first()
+        if not customer:
+             logger.warning(f"Agent {current_user.email} tried to create ticket for non-existent customer {ticket_in.customer_email}")
+             raise HTTPException(status_code=404, detail=f"Customer with email {ticket_in.customer_email} not found.")
+        creator_id = customer.user_id
+        creator_user = customer
+        logger.info(f"Agent {current_user.email} creating ticket for customer {customer.email} (ID: {creator_id})")
+    else:
+         logger.info(f"Customer {current_user.email} creating ticket for themselves (ID: {creator_id})")
+
+
+    # 3. Prepare initial Ticket Data (Defaults before AI)
+    # We create the object but don't set severity/priority yet
+    ticket = Ticket(
+        issue_description=ticket_in.issue_description,
+        created_by_id=creator_id,
+        category_id=category.category_id,
+        status=TicketStatus.new,
+        # Set initial low values, AI will override if successful
+        severity=Severity.low,
+        priority=Priority.low,
+        created_at=datetime.utcnow(),
+        updated_at=datetime.utcnow(),
+    )
+
+    ai_log = None
+    creation_log = None
+
+    try:
+        session.add(ticket)
+        session.flush() # Get the ticket_id
+        session.refresh(ticket)
+        logger.info(f"Ticket object created (ID: {ticket.ticket_id}), pre-AI, pre-commit.")
+
+        # 4. Call REAL AI service (ASYNC) to get suggestions
+        ai_suggestion_data = await ai_service.get_ai_classification(session=session, ticket=ticket)
+        logger.info(f"AI suggestion received for ticket {ticket.ticket_id}: {ai_suggestion_data}")
+
+        # --- NEW LOGIC: Apply AI suggestions to the ticket object ---
+        suggested_severity = ai_suggestion_data.get("suggested_severity")
+        suggested_priority = None # We derive priority from severity for now
+        # You could add logic based on confidence score: if ai_suggestion_data.get("confidence_score", 0.0) > 0.7:
+        if suggested_severity and suggested_severity in [Severity.low, Severity.medium, Severity.high]:
+             ticket.severity = suggested_severity
+             logger.info(f"Applying AI suggested severity '{suggested_severity}' to ticket {ticket.ticket_id}.")
+             # Simple rule: Priority matches Severity unless overridden later
+             if suggested_severity == Severity.high:
+                 suggested_priority = Priority.high
+             elif suggested_severity == Severity.medium:
+                 suggested_priority = Priority.medium
+             else:
+                 suggested_priority = Priority.low
+             ticket.priority = suggested_priority
+             logger.info(f"Applying derived priority '{suggested_priority}' to ticket {ticket.ticket_id}.")
+        else:
+             logger.warning(f"AI did not provide a valid severity for ticket {ticket.ticket_id}. Keeping default '{ticket.severity}'.")
+        # -----------------------------------------------------------
+
+        # 5. Create AI Log (Sync) - Still log the full suggestion
+        ai_log = AiClassification(
+            ticket_id=ticket.ticket_id,
+            suggested_severity=ai_suggestion_data.get("suggested_severity"), # Log what AI said
+            suggested_category_id=ai_suggestion_data.get("suggested_category_id"),
+            suggestion_reason=ai_suggestion_data.get("suggestion_reason", "N/A"),
+            confidence_score=ai_suggestion_data.get("confidence_score"),
+            prompt_used=ai_suggestion_data.get("prompt_used", "N/A"),
+        )
+        session.add(ai_log)
+        logger.info(f"AI Classification log prepared for ticket {ticket.ticket_id}.")
+
+        # 6. Create initial Action Log Entry (Ticket Creation)
+        creation_note = f"Ticket created by user ({creator_user.name}). Initial AI Severity: {ticket.severity}, Priority: {ticket.priority}." # Update note
+        if current_user.role == UserRole.agent and ticket_in.customer_email:
+             creation_note = f"Ticket created by agent ({current_user.name}) for customer ({creator_user.name}). Initial AI Severity: {ticket.severity}, Priority: {ticket.priority}."
+
+        creation_log = TicketActionLog(
+            ticket_id=ticket.ticket_id,
+            updated_by_id=current_user.user_id, # API user
+            action_note=creation_note,
+            status_change=TicketStatus.new
+        )
+        session.add(creation_log)
+        logger.info(f"Creation action log prepared for ticket {ticket.ticket_id}.")
+
+        # 7. Commit Transaction (Sync) - This saves the ticket with AI-applied values
+        session.add(ticket) # Ensure the updated ticket object is added again before commit
+        session.commit()
+        session.refresh(ticket)
+        if ai_log: session.refresh(ai_log)
+        if creation_log: session.refresh(creation_log)
+        logger.info(f"Commit successful for ticket {ticket.ticket_id} with Severity={ticket.severity}, Priority={ticket.priority}.")
+
+        # 8. Call MOCK Notification service (SYNC - NO await)
+        # ... (Notification logic remains the same) ...
+        if creator_user:
+            try:
+                notification_service.send_notification(
+                    to=creator_user.email,
+                    message=f"Your ticket #{ticket.ticket_id} ('{ticket.issue_description[:30]}...') has been created successfully.",
+                )
+            except Exception as notify_exc: logger.error(...)
+        else: logger.error(...)
+        try:
+            notification_service.send_notification(
+               to="agent_group@nexdesk.com",
+               message=f"New ticket #{ticket.ticket_id} created..."
+            )
+        except Exception as notify_exc: logger.error(...)
+
+
+    except HTTPException as http_exc:
+         logger.warning(f"HTTPException during ticket creation: {http_exc.detail}")
+         session.rollback()
+         raise http_exc
+    except Exception as e:
+        logger.error(f"Error during async ticket creation: {e}", exc_info=True)
+        session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="An error occurred while creating the ticket.",
+        )
+
+    return ticket
+
+
+# --- GET Endpoints remain SYNC ---
+@router.get("/my-created", response_model=List[TicketRead])
+def read_my_created_tickets(*, session: Session = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(Ticket).where(Ticket.created_by_id == current_user.user_id).order_by(Ticket.updated_at.desc())
+    tickets = session.exec(statement).all()
+    return tickets
+
+@router.get("/categories", response_model=List[IssueCategoryRead])
+def get_categories(*, session: Session = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(IssueCategory).order_by(IssueCategory.category_name)
+    categories = session.exec(statement).all()
+    return categories
+
+@router.get("/unassigned", response_model=List[TicketRead])
+def read_unassigned_tickets(*, session: Session = Depends(get_session), current_user: User = Depends(get_current_user)):
+    if current_user.role not in [UserRole.agent, UserRole.manager]:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized.")
+    statement = select(Ticket).where(
+        (Ticket.status == TicketStatus.new) | (Ticket.status == TicketStatus.reopened)
+    ).order_by(Ticket.created_at)
+    tickets = session.exec(statement).all()
+    return tickets
+
+@router.get("/my", response_model=List[TicketRead])
+def read_my_assigned_tickets(*, session: Session = Depends(get_session), current_user: User = Depends(get_current_user)):
+    if current_user.role != UserRole.engineer:
+         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized.")
+    open_statuses = [TicketStatus.assigned, TicketStatus.in_progress, TicketStatus.on_hold]
+    statement = select(Ticket).where(Ticket.assigned_to_id == current_user.user_id).where(
+        Ticket.status.in_(open_statuses)
+    ).order_by(Ticket.priority.desc(), Ticket.created_at)
+    tickets = session.exec(statement).all()
+    return tickets
+
+@router.get("/engineers", response_model=List[UserRead])
+def get_engineers(*, session: Session = Depends(get_session), current_user: User = Depends(get_current_user)):
+    if current_user.role not in [UserRole.agent, UserRole.manager]:
+         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized.")
+    statement = select(User).where(User.role == UserRole.engineer).order_by(User.name)
+    engineers = session.exec(statement).all()
+    return engineers
+
+
+# --- PUT Endpoints become SYNC again (as they only call sync services now) ---
+
+@router.put("/{ticket_id}/assign", response_model=TicketRead)
+def assign_ticket_endpoint( # <--- Removed async
+    *,
+    session: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user), # Assigner
+    ticket_id: int,
+    assign_request: TicketAssignRequest
+):
+    """Assign a ticket to an engineer (agents/managers). SYNC."""
+    if current_user.role not in [UserRole.agent, UserRole.manager]:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized.")
+    ticket = session.get(Ticket, ticket_id)
+    if not ticket: raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found")
+    engineer = session.get(User, assign_request.engineer_id)
+    if not engineer: raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Engineer user not found")
+
+    try:
+        # Call the SYNC service function (NO await)
+        updated_ticket = ticket_service.assign_ticket(
+            session=session, ticket=ticket, engineer=engineer, assigner=current_user
+        )
+    except HTTPException as http_exc:
+        raise http_exc
+    except Exception as e:
+        logger.error(f"Unexpected error assigning ticket {ticket_id}: {e}", exc_info=True)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Could not assign ticket.")
+
+    return updated_ticket
+
+
+@router.put("/{ticket_id}/status", response_model=TicketRead)
+def update_ticket_status_endpoint( # <--- Removed async
+    *,
+    session: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user), # User making change
+    ticket_id: int,
+    status_update: TicketStatusUpdateRequest
+):
+    """Update ticket status (primarily engineers). SYNC."""
+    ticket = session.get(Ticket, ticket_id)
+    if not ticket: raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found")
+
+    try:
+        # Call the SYNC service function (NO await)
+        updated_ticket = ticket_service.update_ticket_status(
+            session=session,
+            ticket=ticket,
+            user=current_user,
+            new_status=status_update.status,
+            note=status_update.note
+        )
+    except HTTPException as http_exc:
+        raise http_exc
+    except Exception as e:
+        logger.error(f"Unexpected error updating status for ticket {ticket_id}: {e}", exc_info=True)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Could not update ticket status.")
+
+    return updated_ticket
+
+
+@router.put("/{ticket_id}/reopen", response_model=TicketRead)
+def reopen_ticket_endpoint( # <--- Removed async
+    *,
+    session: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user), # Customer
+    ticket_id: int,
+    reopen_request: TicketReopenRequest
+):
+    """Reopen a resolved/closed ticket (customer). SYNC."""
+    ticket = session.get(Ticket, ticket_id)
+    if not ticket: raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found")
+
+    try:
+        # Call the SYNC service function (NO await)
+        updated_ticket = ticket_service.reopen_ticket(
+            session=session,
+            ticket=ticket,
+            user=current_user,
+            note=reopen_request.note
+        )
+    except HTTPException as http_exc:
+        raise http_exc
+    except Exception as e:
+        logger.error(f"Unexpected error reopening ticket {ticket_id}: {e}", exc_info=True)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Could not reopen ticket.")
+
+    return updated_ticket
+
+
+

@@ -1,15 +1,128 @@
-# Python Virtual Environment
+# ============================================
+# BACKEND - Python / FastAPI
+# ============================================
+
+# Virtual Environment
 venv/
+env/
+ENV/
+.venv/
+.env/
+virtualenv/
 
-# Python cache
+# Python Bytecode
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
+*.so
+.Python
 
-# Local database file
-# (Even though we're using MySQL, if you ever used a .db file, it would be ignored)
+# Distribution / Packaging
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# PyInstaller
+*.manifest
+*.spec
+
+# Unit Tests / Coverage
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+.hypothesis/
+.pytest_cache/
+nosetests.xml
+coverage.xml
+*.cover
+.cache
+
+# Translations
+*.mo
+*.pot
+
+# Django (if you use it)
+*.log
+local_settings.py
+db.sqlite3
+db.sqlite3-journal
+
+# Flask (if you use it)
+instance/
+.webassets-cache
+
+# Scrapy (if you use it)
+.scrapy
+
+# Sphinx documentation
+docs/_build/
+
+# PyBuilder
+target/
+
+# Jupyter Notebook
+.ipynb_checkpoints
+
+# pyenv
+.python-version
+
+# Celery
+celerybeat-schedule
+celerybeat.pid
+
+# SageMath
+*.sage.py
+
+# Environment
+.env
+.env.local
+.env.production
+.venv
+
+# Spyder project
+.spyderproject
+.spyproject
+
+# Rope project
+.ropeproject
+
+# mkdocs documentation
+/site
+
+# mypy
+.mypy_cache/
+.dmypy.json
+dmypy.json
+
+# Pyre type checker
+.pyre/
+
+# Database
 *.db
 *.sqlite
 *.sqlite3
+*.db-journal
 
-# Local config (if we ever move secrets)
-.env
+# Alembic
+alembic/versions/__pycache__/
+
+# IDE
+.vscode/
+.idea/
+.DS_Store

@@ -1,16 +1,48 @@
-# React + Vite
+# NexDesk - Help Desk Pro
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+A production-grade help desk application built with React 18, Vite, and FastAPI.
 
-Currently, two official plugins are available:
+## Features
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Babel](https://babeljs.io/) (or [oxc](https://oxc.rs) when used in [rolldown-vite](https://vite.dev/guide/rolldown)) for Fast Refresh
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/) for Fast Refresh
+✅ **Role-Based Access Control** - Customer, Agent, Engineer, Manager roles  
+✅ **AI-Powered Ticket Classification** - Automatic severity detection  
+✅ **Real-Time Ticket Management** - Full CRUD with status workflows  
+✅ **SLA Monitoring** - Track and report SLA breaches  
+✅ **Analytics Dashboard** - Comprehensive metrics and charts  
+✅ **Feedback System** - Customer satisfaction ratings  
+✅ **Dark Mode** - Beautiful UI with theme switching  
 
-## React Compiler
+## Tech Stack
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+- **Framework**: React 18 with Vite
+- **Language**: JavaScript (JSX)
+- **Styling**: Tailwind CSS
+- **Routing**: React Router v6
+- **Icons**: Lucide React
+- **Charts**: Recharts
+- **Notifications**: Sonner
 
-## Expanding the ESLint configuration
+## Project Structure
 
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and [`typescript-eslint`](https://typescript-eslint.io) in your project.
+src/
+├── lib/ # Core utilities & contexts
+│ ├── utils.js
+│ ├── mock-data.js # API integration layer
+│ ├── theme-context.jsx
+│ └── auth-context.jsx
+├── components/ # Reusable components
+│ ├── ui/ # Base UI components
+│ ├── layout/ # Layout components
+│ └── ... # App-specific components
+├── pages/ # Page components
+│ ├── LoginPage.jsx
+│ ├── DashboardPage.jsx
+│ ├── CreateTicketPage.jsx
+│ └── ...
+├── App.jsx # Main router
+├── main.jsx # React entry point
+└── index.css # Global styles
+
+## Installation
+
+1. **Install dependencies**:
