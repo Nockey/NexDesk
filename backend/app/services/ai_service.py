@@ -4,7 +4,8 @@ import json
 from sqlmodel import Session, select
 from tenacity import retry, stop_after_attempt, wait_exponential, RetryError
 
-from app.models.models import Ticket, IssueCategory, Severity
+from app.models.models import Ticket, IssueCategory, TicketSeverity
+
 from app.core.config import settings # Import settings
 
 logger = logging.getLogger(__name__)
@@ -16,7 +17,7 @@ GEMINI_JSON_SCHEMA = {
         "suggested_severity": {
             "type": "STRING",
             "description": "Suggested severity: low, medium, or high.",
-            "enum": [Severity.low.value, Severity.medium.value, Severity.high.value] # Use enum values
+            "enum": [TicketSeverity.low.value, TicketSeverity.medium.value, TicketSeverity.high.value] # Use enum values
         },
         "suggested_category_name": {
             "type": "STRING",

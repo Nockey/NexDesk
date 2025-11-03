@@ -1,15 +1,20 @@
 import re
+import logging
+import uuid
+from datetime import datetime, timedelta
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlmodel import Session, select
-from typing import Any
 
 from app.models.models import User, UserRole
-from app.models.schemas import UserCreate, UserRead, Token
+from app.models.models import TicketCreate, TicketRead, TicketAssignRequest, TicketStatusUpdateRequest, UserRead, IssueCategoryRead, TicketReopenRequest
+from app.models.models import UserCreate, Token
 from app.api.dependencies import get_session
 from app.core import security
+from app.services.security_service import security_service
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 @router.post("/register", response_model=UserRead)
@@ -17,15 +22,15 @@ def register_new_user(
     *, session: Session = Depends(get_session), user_in: UserCreate
 ) -> User:
     """
-    Create a new user.
-    - Validates email and password.
-    - Hashes the password.
-    - Saves to the database.
+    Create a new user with email verification.
     """
-    # Check if user with this email already exists
+    logger.info(f"Registration attempted for email: {user_in.email}")
+    
+    # Check if user exists
     statement = select(User).where(User.email == user_in.email)
     existing_user = session.exec(statement).first()
     if existing_user:
+        logger.warning(f"Registration failed: Email already exists: {user_in.email}")
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="A user with this email already exists.",
@@ -54,20 +59,33 @@ def register_new_user(
             detail="Password must contain at least one special character.",
         )
 
-    # Hash the password
+    # Hash password
     hashed_password = security.get_password_hash(user_in.password)
 
-    # Create user object
-    # We use .from_orm() to create the User model from the UserCreate schema
-    user = User.from_orm(user_in, update={"password_hash": hashed_password})
+    # Create user with verification token
+    verification_token = str(uuid.uuid4())
+    user = User(
+        name=user_in.name,
+        email=user_in.email,
+        password_hash=hashed_password,
+        role=user_in.role,
+        contact_number=user_in.contact_number,
+        location=user_in.location,
+        email_verified=False,
+        verification_token=verification_token,
+        verification_token_expires=datetime.utcnow() + timedelta(hours=24),
+        account_locked=False,
+        failed_login_attempts=0
+    )
 
-    # Add to session, commit, and refresh
     session.add(user)
     try:
         session.commit()
         session.refresh(user)
+        logger.info(f"User registered successfully: {user_in.email}")
     except Exception as e:
         session.rollback()
+        logger.error(f"Registration error: {e}", exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"An error occurred while creating the user: {e}",
